@@ -4,11 +4,12 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::output_projection::Snapshot;
 
 const RAW_FILE: &str = "raw.log";
+const GC_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub struct OutputRefInfo {
@@ -30,8 +31,14 @@ struct OutputStoreManagerInner {
     max_bytes: u64,
     used_bytes: AtomicU64,
     // Serializes GC with creation/deletion and protects all live stores.
-    active: Mutex<HashSet<PathBuf>>,
+    state: Mutex<StoreState>,
     _instance_lock: File,
+}
+
+#[derive(Default)]
+struct StoreState {
+    active: HashSet<PathBuf>,
+    last_gc: Option<Instant>,
 }
 
 pub struct OutputStore {
@@ -70,7 +77,7 @@ impl OutputStoreManager {
                 retention,
                 max_bytes,
                 used_bytes: AtomicU64::new(0),
-                active: Mutex::new(HashSet::new()),
+                state: Mutex::new(StoreState::default()),
                 _instance_lock: instance_lock,
             }),
         };
@@ -102,8 +109,8 @@ impl OutputStoreManager {
     }
 
     pub fn create_artifact(&self) -> io::Result<OutputStore> {
-        self.gc()?;
-        let mut active = self.inner.active.lock().unwrap();
+        self.gc_if_due()?;
+        let mut state = self.inner.state.lock().unwrap();
         if self.inner.used_bytes.load(Ordering::SeqCst) >= self.inner.max_bytes {
             return Err(io::Error::other("output store capacity exhausted"));
         }
@@ -136,7 +143,7 @@ impl OutputStoreManager {
                 return Err(error);
             }
         };
-        active.insert(dir.clone());
+        state.active.insert(dir.clone());
         Ok(OutputStore {
             manager: self.clone(),
             dir,
@@ -149,26 +156,51 @@ impl OutputStoreManager {
     }
 
     pub fn gc(&self) -> io::Result<()> {
-        let active = self.inner.active.lock().unwrap();
+        self.gc_locked(&mut self.inner.state.lock().unwrap())
+    }
+
+    fn gc_if_due(&self) -> io::Result<()> {
+        let mut state = self.inner.state.lock().unwrap();
+        if state
+            .last_gc
+            .is_some_and(|last| last.elapsed() < GC_INTERVAL.min(self.inner.retention))
+            && self.inner.used_bytes.load(Ordering::SeqCst) < self.inner.max_bytes
+        {
+            return Ok(());
+        }
+        self.gc_locked(&mut state)
+    }
+
+    fn gc_locked(&self, state: &mut StoreState) -> io::Result<()> {
         for (dir, meta) in self.logs()? {
-            if !active.contains(&dir)
+            if !state.active.contains(&dir)
                 && meta.modified()?.elapsed().unwrap_or_default() >= self.inner.retention
                 && remove_log(&dir).is_ok()
             {
                 self.release_bytes(meta.len());
             }
         }
+        state.last_gc = Some(Instant::now());
         Ok(())
     }
 
     fn reserve_bytes(&self, bytes: u64) -> io::Result<()> {
-        self.inner
-            .used_bytes
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                current
-                    .checked_add(bytes)
-                    .filter(|next| *next <= self.inner.max_bytes)
-            })
+        let reserve = || {
+            self.inner
+                .used_bytes
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                    current
+                        .checked_add(bytes)
+                        .filter(|next| *next <= self.inner.max_bytes)
+                })
+        };
+        if reserve().is_ok() {
+            return Ok(());
+        }
+        // A write can exhaust capacity between scheduled scans. Reclaim expired
+        // inactive logs before rejecting it, even inside the normal GC interval.
+        self.gc()?;
+        reserve()
             .map(|_| ())
             .map_err(|_| io::Error::other("output store capacity exceeded"))
     }
@@ -268,7 +300,7 @@ impl OutputStore {
         if self.file.is_none() {
             return Ok(());
         }
-        let _active = self.manager.inner.active.lock().unwrap();
+        let _state = self.manager.inner.state.lock().unwrap();
         remove_log(&self.dir)?;
         self.file.take();
         self.manager.release_bytes(self.committed_bytes);
@@ -285,7 +317,13 @@ impl Drop for OutputStore {
         if !self.published {
             let _ = self.delete();
         }
-        self.manager.inner.active.lock().unwrap().remove(&self.dir);
+        self.manager
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .active
+            .remove(&self.dir);
     }
 }
 
@@ -416,6 +454,45 @@ mod tests {
         drop(store);
         manager.gc().unwrap();
         assert!(path.exists());
+    }
+
+    #[test]
+    fn artifact_creation_defers_expiry_scans_until_the_gc_interval() {
+        let root = TempDir::new().unwrap();
+        let manager = manager(root.path(), 1024);
+        let mut store = manager.create_artifact().unwrap();
+        store.append(b"expired").unwrap();
+        store.publish();
+        let path = store.ref_info().path;
+        drop(store);
+        age(&path);
+
+        drop(manager.create_artifact().unwrap());
+        assert!(path.exists(), "ordinary creation should skip the full scan");
+
+        manager.inner.state.lock().unwrap().last_gc = Some(Instant::now() - GC_INTERVAL);
+        drop(manager.create_artifact().unwrap());
+        assert!(!path.exists());
+        assert_eq!(manager.inner.used_bytes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn writes_reclaim_expired_logs_under_capacity_pressure_before_the_next_scan() {
+        let root = TempDir::new().unwrap();
+        let manager = manager(root.path(), 8);
+        let mut expired = manager.create_artifact().unwrap();
+        expired.append(b"12345").unwrap();
+        expired.publish();
+        let expired_path = expired.ref_info().path;
+        drop(expired);
+        age(&expired_path);
+
+        let mut live = manager.create_artifact().unwrap();
+        assert!(expired_path.exists(), "the normal scan is not due yet");
+        live.append(b"live").unwrap();
+        assert!(!expired_path.exists());
+        assert_eq!(manager.inner.used_bytes.load(Ordering::SeqCst), 4);
+        assert_eq!(fs::read(live.snapshot(0).path).unwrap(), b"live");
     }
 
     #[test]

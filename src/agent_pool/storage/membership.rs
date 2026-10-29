@@ -84,15 +84,33 @@ impl PoolStorage {
                     )
                     .map_err(|_| storage_error())?;
             }
-            transaction
-                .execute(
-                    "DELETE FROM delivery_receipts WHERE EXISTS (
-                   SELECT 1 FROM members m WHERE m.id=delivery_receipts.member_id
-                   AND m.principal=?1 AND m.session=?2
-                   AND delivery_receipts.cursor<=m.receipt_offered_cursor)",
-                    params![principal, session],
-                )
-                .map_err(|_| storage_error())?;
+            // Start with this session's members so ACK work uses the receipt
+            // member/cursor index instead of scanning every session's receipts.
+            // Unlike inbox offers, receipt ACKs also retire expired members'
+            // offers when those members remain behind the bounded cleanup.
+            let receipt_offers: Vec<(i64, i64)> = {
+                let mut statement = transaction
+                    .prepare(
+                        "SELECT id,receipt_offered_cursor FROM members
+                         WHERE principal=?1 AND session=?2 AND receipt_offered_cursor IS NOT NULL",
+                    )
+                    .map_err(|_| storage_error())?;
+                statement
+                    .query_map(params![principal, session], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .map_err(|_| storage_error())?
+                    .collect::<rusqlite::Result<_>>()
+                    .map_err(|_| storage_error())?
+            };
+            for (member_id, cursor) in receipt_offers {
+                transaction
+                    .execute(
+                        "DELETE FROM delivery_receipts WHERE member_id=?1 AND cursor<=?2",
+                        params![member_id, cursor],
+                    )
+                    .map_err(|_| storage_error())?;
+            }
             transaction.execute(
                 "UPDATE members SET receipt_offered_cursor=NULL WHERE principal=?1 AND session=?2",
                 params![principal, session],

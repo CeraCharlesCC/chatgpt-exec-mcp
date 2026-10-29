@@ -372,6 +372,8 @@ async fn legacy_pending_messages_migrate_without_guessing_sender_identity() {
          DROP TRIGGER member_join_revision;
          DROP TRIGGER member_leave_revision;
          DROP TABLE pool_revisions;
+         DROP INDEX messages_sender_member_id;
+         DROP INDEX admin_messages_sender_member_id;
          ALTER TABLE messages DROP COLUMN sender_member_id;
          ALTER TABLE admin_messages DROP COLUMN sender_member_id;
          ALTER TABLE admin_messages DROP COLUMN offered_at;

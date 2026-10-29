@@ -22,6 +22,9 @@ use crate::output_store::OutputStore;
 use crate::session_id::SessionId;
 
 const CAPTURE_QUEUE_CHUNKS: usize = 128;
+// Drain only ready chunks: interactive output never waits for a batch to fill.
+// The pipe and PTY readers use at most 8 KiB per chunk.
+const CAPTURE_BATCH_CHUNKS: usize = 32;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const FORCE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -186,24 +189,38 @@ impl Session {
 
     fn spawn_capture_writer(session: Arc<Self>, mut capture_rx: mpsc::Receiver<CaptureChunk>) {
         tokio::spawn(async move {
-            while let Some(chunk) = capture_rx.recv().await {
-                let stream = chunk.stream;
+            let mut chunks = Vec::with_capacity(CAPTURE_BATCH_CHUNKS);
+            while capture_rx
+                .recv_many(&mut chunks, CAPTURE_BATCH_CHUNKS)
+                .await
+                > 0
+            {
+                let count = chunks.len() as u64;
                 let store = Arc::clone(&session.output_store);
                 let append_result = tokio::task::spawn_blocking(move || {
-                    let mut store = lock_output_store(&store)?;
-                    store.append(&chunk.bytes)
+                    let mut store = lock_output_store(&store)
+                        .map_err(|error| format!("output capture failed: {error}"))?;
+                    // Keep per-chunk capacity accounting and stop at the first
+                    // failure, preserving the successfully captured prefix.
+                    for chunk in &chunks {
+                        store.append(&chunk.bytes).map_err(|error| {
+                            format!("output capture failed on {:?}: {error}", chunk.stream)
+                        })?;
+                    }
+                    Ok::<_, String>(chunks)
                 })
                 .await
-                .map_err(|error| io::Error::other(format!("output writer task failed: {error}")))
+                .map_err(|error| format!("output writer task failed: {error}"))
                 .and_then(|result| result);
 
                 match append_result {
-                    Ok(_) => {
-                        session.output_sequence.fetch_add(1, Ordering::SeqCst);
+                    Ok(mut batch) => {
+                        batch.clear();
+                        chunks = batch;
+                        session.output_sequence.fetch_add(count, Ordering::SeqCst);
                         session.output_notify.notify_waiters();
                     }
-                    Err(error) => {
-                        let message = format!("output capture failed on {stream:?}: {error}");
+                    Err(message) => {
                         session.record_capture_error(message, true);
                         break;
                     }

@@ -596,6 +596,162 @@ fn removing_last_inbox_recipient_immediately_reclaims_message() {
 }
 
 #[test]
+fn member_deletion_and_receipt_ack_use_child_indexes_after_schema_upgrade() {
+    let (directory, mut storage) = storage();
+    for upgrade in [false, true] {
+        if upgrade {
+            storage
+                .connection()
+                .unwrap()
+                .execute_batch(
+                    "DROP INDEX messages_sender_member_id;
+                     DROP INDEX admin_messages_sender_member_id;",
+                )
+                .unwrap();
+            drop(storage);
+            storage = reopen(&directory).unwrap();
+        }
+        let connection = storage.connection().unwrap();
+        let member_plan: Vec<String> = connection
+            .prepare("EXPLAIN QUERY PLAN DELETE FROM members WHERE id=?1")
+            .unwrap()
+            .query_map([1], |row| row.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for (table, index) in [
+            ("messages", "messages_sender_member_id"),
+            ("admin_messages", "admin_messages_sender_member_id"),
+        ] {
+            assert!(
+                member_plan.iter().any(|detail| detail.contains(index)),
+                "expected sender index, query plan: {member_plan:?}"
+            );
+            assert!(
+                !member_plan
+                    .iter()
+                    .any(|detail| detail.contains(&format!("SCAN {table}"))),
+                "unexpected child table scan: {member_plan:?}"
+            );
+        }
+        let receipt_plan: Vec<String> = connection
+            .prepare(
+                "EXPLAIN QUERY PLAN DELETE FROM delivery_receipts WHERE member_id=?1 AND cursor<=?2",
+            )
+            .unwrap()
+            .query_map(params![1, 10], |row| row.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            receipt_plan.iter().any(|detail| {
+                detail.contains("receipt_member_cursor") && detail.contains("cursor<?")
+            }),
+            "expected receipt member/cursor index, query plan: {receipt_plan:?}"
+        );
+        assert!(
+            !receipt_plan
+                .iter()
+                .any(|detail| detail.contains("SCAN delivery_receipts")),
+            "unexpected receipt scan: {receipt_plan:?}"
+        );
+    }
+}
+
+#[test]
+fn receipt_ack_preserves_unoffered_and_unrelated_receipts_and_overlap_semantics() {
+    for retire in [false, true] {
+        let (_directory, storage) = storage();
+        let now = now_ms();
+        // Bounded cleanup leaves this session's expired member in place.
+        for number in 0..EXPIRY_BATCH_SIZE {
+            insert_member(&storage, "backlog", &format!("stale-{number}"), 0);
+        }
+        let first = insert_member(&storage, "first", "session", now + 60_000);
+        let second = insert_member(&storage, "second", "session", now + 60_000);
+        let expired = insert_member(&storage, "expired", "session", now - 1);
+        let other_session = insert_member(&storage, "first", "other", now + 60_000);
+        let other_principal = insert_member(&storage, "third", "session", now + 60_000);
+        let unoffered = insert_member(&storage, "fourth", "session", now + 60_000);
+        let members = [
+            first,
+            second,
+            expired,
+            other_session,
+            other_principal,
+            unoffered,
+        ];
+        {
+            let connection = storage.connection().unwrap();
+            connection
+                .execute(
+                    "UPDATE members SET principal='other' WHERE id=?1",
+                    [other_principal],
+                )
+                .unwrap();
+            for member in members {
+                for cursor in [member * 10, member * 10 + 1] {
+                    connection.execute(
+                        "INSERT INTO delivery_receipts(cursor,member_id,message_id,pool,recipient,recipient_member_id,offered_at)
+                         VALUES(?1,?2,?3,'first','recipient',?2,?4)",
+                        params![cursor, member, format!("message-{cursor}"), now],
+                    ).unwrap();
+                }
+                if member != unoffered {
+                    connection
+                        .execute(
+                            "UPDATE members SET receipt_offered_cursor=?2 WHERE id=?1",
+                            params![member, member * 10],
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        if retire {
+            storage.begin_tool_state("owner", Some("session")).unwrap();
+        } else {
+            storage
+                .refresh_tool_state("owner", Some("session"))
+                .unwrap();
+        }
+        let connection = storage.connection().unwrap();
+        let remaining: Vec<i64> = connection
+            .prepare("SELECT cursor FROM delivery_receipts ORDER BY cursor")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let expected: Vec<i64> = members
+            .into_iter()
+            .flat_map(|member| [member * 10, member * 10 + 1])
+            .filter(|cursor| !retire || ![first * 10, second * 10, expired * 10].contains(cursor))
+            .collect();
+        assert_eq!(remaining, expected, "retire={retire}");
+        for member in members {
+            let cursor: Option<i64> = connection
+                .query_row(
+                    "SELECT receipt_offered_cursor FROM members WHERE id=?1",
+                    [member],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let reset =
+                member == unoffered || (retire && [first, second, expired].contains(&member));
+            assert_eq!(cursor, (!reset).then_some(member * 10));
+        }
+        let expires: i64 = connection
+            .query_row(
+                "SELECT expires FROM members WHERE id=?1",
+                [expired],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(expires, now - 1, "ACK must not revive an expired member");
+    }
+}
+
+#[test]
 fn expiration_cleanup_uses_index_without_scanning_members() {
     let (_directory, storage) = storage();
     let connection = storage.connection().unwrap();

@@ -95,6 +95,65 @@ async fn terminal(
 }
 
 #[tokio::test]
+async fn large_capture_preserves_binary_output_and_both_streams_across_batches() {
+    let workspace = TempDir::new().unwrap();
+    let manager = manager(&workspace);
+    let mut command = args(
+        "python3 -c 'import sys; sys.stdout.buffer.write(bytes(range(256)) * 16384); sys.stdout.buffer.flush(); sys.stderr.buffer.write(b\"stderr-marker\")'",
+        1,
+    );
+    command.yield_time_ms = Some(30_000);
+    let response = manager.exec_command(command).await.unwrap();
+    assert_eq!(response.exit_code, Some(0));
+    assert!(response.capture_error.is_none(), "{response:?}");
+    let reference = response.output_ref.unwrap();
+    assert_eq!(reference.capture_status, "complete");
+    let mut raw = std::fs::read(reference.path).unwrap();
+    assert_eq!(reference.stored_bytes, raw.len() as u64);
+    // Separate pipe readers can interleave the final stderr bytes with stdout.
+    // Each stream must still be complete and retain its original byte order.
+    let marker = b"stderr-marker";
+    let offset = raw
+        .windows(marker.len())
+        .position(|part| part == marker)
+        .unwrap();
+    raw.drain(offset..offset + marker.len());
+    let expected: Vec<u8> = (0..=255).cycle().take(4 * 1024 * 1024).collect();
+    assert_eq!(raw, expected);
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn capacity_failure_during_large_capture_retains_the_exact_written_prefix() {
+    let workspace = TempDir::new().unwrap();
+    let mut config = test_config(&workspace);
+    config.output_store_max_bytes = 16 * 1024 + 1;
+    let manager = ProcessManager::new(config).unwrap();
+    let mut command = args(
+        "python3 -c 'import sys; sys.stdout.buffer.write(bytes(range(256)) * 16384)'",
+        1,
+    );
+    command.yield_time_ms = Some(30_000);
+    let response = manager.exec_command(command).await.unwrap();
+    assert!(
+        response
+            .capture_error
+            .as_deref()
+            .unwrap()
+            .contains("capacity")
+    );
+    let reference = response.output_ref.unwrap();
+    assert_eq!(reference.capture_status, "incomplete");
+    let raw = std::fs::read(reference.path).unwrap();
+    assert!(!raw.is_empty());
+    assert!(raw.len() <= 16 * 1024 + 1);
+    assert_eq!(reference.stored_bytes, raw.len() as u64);
+    let expected: Vec<u8> = (0..=255).cycle().take(raw.len()).collect();
+    assert_eq!(raw, expected);
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
 async fn split_scalar_defers_incomplete_bytes_then_preserves_malformed_raw_output() {
     let workspace = TempDir::new().unwrap();
     gate(&workspace, "scalar-gate");

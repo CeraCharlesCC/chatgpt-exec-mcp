@@ -35,17 +35,24 @@ function renderFilters(state, events, starts, finishes, conversation) {
   syncOptions($('#activityAgent'), options(agents, 'All agents'), state.agent);
   syncOptions($('#activitySession'), options(sessions, 'All sessions'), state.session);
 }
-function eventMarkup(e, state) {
+function eventMarkup(e, state, cache) {
+  // Polls decode fresh objects. Compare the markup inputs so unchanged page
+  // events skip formatting and tokenization even when Prism's cache is full.
+  const signature = JSON.stringify([state.view, state.format, e.kind, e.detail,
+    e.timestamp_ms, e.level, e.session, e.agents]);
+  const cached = cache.get(e.id);
+  if (cached?.signature === signature) return cached.html;
   const body = toolDetail(e, state.format);
-  if (state.view === 'logs') {
-    return `<div class="logmeta${e.kind === 'tool.error' ? ' lvl-error' : ''}">${new Date(e.timestamp_ms).toLocaleTimeString()} [${esc(e.level)}] ${esc(e.kind)}${e.session ? ' session=' + esc(e.session) : ''}</div>${body}`;
-  }
-  return `<article class="event lvl-${esc(e.level)}"><div class="event-head"><span class="event-kind">${esc(e.kind)}</span>${time(e.timestamp_ms)}</div>${e.agents?.length ? `<div class="chips">${e.agents.map(a => `<span class="chip">${esc(a.pool)}/${esc(a.agent)}</span>`).join('')}</div>` : ''}${body}</article>`;
+  const html = state.view === 'logs'
+    ? `<div class="logmeta${e.kind === 'tool.error' ? ' lvl-error' : ''}">${new Date(e.timestamp_ms).toLocaleTimeString()} [${esc(e.level)}] ${esc(e.kind)}${e.session ? ' session=' + esc(e.session) : ''}</div>${body}`
+    : `<article class="event lvl-${esc(e.level)}"><div class="event-head"><span class="event-kind">${esc(e.kind)}</span>${time(e.timestamp_ms)}</div>${e.agents?.length ? `<div class="chips">${e.agents.map(a => `<span class="chip">${esc(a.pool)}/${esc(a.agent)}</span>`).join('')}</div>` : ''}${body}</article>`;
+  cache.set(e.id, {signature, html});
+  return html;
 }
-function groupMarkup(item, state) {
-  if (!item.start) return eventMarkup(item, state);
+function groupMarkup(item, state, cache) {
+  if (!item.start) return eventMarkup(item, state, cache);
   const finish = item.finish;
-  return `<article class="event${finish?.kind === 'tool.error' ? ' lvl-error' : ''}"><details class="tool-group" open><summary>${esc(eventTool(item.start) || 'Tool call')}<span class="chip">${finish ? esc(finish.kind) : 'In progress'}</span></summary><div data-group-part="start">${eventMarkup(item.start, state)}</div><div data-group-part="finish">${finish ? eventMarkup(finish, state) : ''}</div></details></article>`;
+  return `<article class="event${finish?.kind === 'tool.error' ? ' lvl-error' : ''}"><details class="tool-group" open><summary>${esc(eventTool(item.start) || 'Tool call')}<span class="chip">${finish ? esc(finish.kind) : 'In progress'}</span></summary><div data-group-part="start">${eventMarkup(item.start, state, cache)}</div><div data-group-part="finish">${finish ? eventMarkup(finish, state, cache) : ''}</div></details></article>`;
 }
 function updateEvent(node, html) {
   const group = node.querySelector('.tool-group');
@@ -112,6 +119,11 @@ export function renderEvents(state) {
       (!state.session || item.session === state.session) &&
       (state.filter !== 'messages' || isMessageEvent(item, starts));
   });
+  // Retain only the visible page (at most 200 events), never previous pages or
+  // hidden filter results. Conversation markup includes live delivery state.
+  const cache = root._eventMarkupCache ||= new Map();
+  const visibleEvents = new Set(conversation ? [] : shown.map(e => e.id));
+  for (const id of cache.keys()) if (!visibleEvents.has(id)) cache.delete(id);
   let rows = shown;
   if (grouping) {
     const visible = new Set(shown.map(e => e.id));
@@ -125,7 +137,7 @@ export function renderEvents(state) {
     });
   }
   syncList(root, rows, item => `${state.view}:${conversation ? 'message:' : 'event:'}${item.key || item.id}`,
-    conversation ? messageMarkup : grouping ? item => groupMarkup(item, state) : item => eventMarkup(item, state),
+    conversation ? messageMarkup : grouping ? item => groupMarkup(item, state, cache) : item => eventMarkup(item, state, cache),
     state.activityLoading ? 'Loading activity…' : state.pool || state.agent || state.session || state.filter !== 'all' ? 'No entries match these filters' : 'No activity yet',
     state.view === 'logs' ? 'logline' : '', conversation ? updateMessage : updateEvent);
   $('#filterCount').textContent = `${shown.length} / ${all.length} ${conversation ? 'messages' : 'events'}${grouping ? ` · ${rows.length} cards` : ''}`;

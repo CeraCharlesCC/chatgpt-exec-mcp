@@ -1088,6 +1088,72 @@ test('formatted tools separate commands, arguments, results and errors safely in
   }
 });
 
+test('200 unchanged events reuse markup without repeating highlighting and invalidate changed inputs', async t => {
+  const data = fixture(), [start, finish] = data.events;
+  data.events = Array.from({length: 100}, (_, i) => [
+    {...start, id: i * 2 + 1, detail: {tool: 'exec_command', arguments: {cmd: `echo "command ${i}"`}}},
+    {...finish, id: i * 2 + 2, detail: {tool: 'exec_command', start_event_id: i * 2 + 1,
+      result: {output: JSON.stringify({index: i, success: true})}}},
+  ]).flat();
+  // More highlighted blocks than the token cache can hold, including multiple
+  // blocks in one event. Every snapshot decodes fresh event objects.
+  data.events[2].detail.arguments.workdir = '/tmp';
+  const {page, poll} = await open(t, data);
+  await page.evaluate(async () => {
+    const {Prism} = await import('/_admin/assets/vendor/prism.js');
+    const highlight = Prism.highlight;
+    window.highlightCalls = [];
+    Prism.highlight = function(text, ...args) {
+      window.highlightCalls.push(text);
+      return highlight.call(this, text, ...args);
+    };
+    window.firstCode = document.querySelector('[data-key="activity:event:1"] code');
+  });
+  for (let i = 0; i < 3; i++) await poll();
+  assert.deepEqual(await page.evaluate(() => window.highlightCalls), []);
+  assert.equal(await page.evaluate(() => window.firstCode === document.querySelector('[data-key="activity:event:1"] code')), true);
+  assert.equal(await page.evaluate(() => document.querySelector('#events')._eventMarkupCache.size), 200);
+  await page.check('#groupTools');
+  await poll();
+  assert.equal(await page.locator('#events > [data-key]').count(), 100);
+  assert.deepEqual(await page.evaluate(() => window.highlightCalls), [], 'grouping reuses event markup');
+
+  data.events[0].detail.arguments.cmd = 'echo "changed command"';
+  data.events[1].detail.result.output = '{"changed":true}';
+  data.events[1].agents = [{pool: 'alpha', agent: 'Updated'}];
+  await poll();
+  const firstGroup = page.locator('[data-key="activity:event:group:1"]');
+  assert.equal(await firstGroup.locator('code.language-bash').textContent(), data.events[0].detail.arguments.cmd);
+  assert.equal(await firstGroup.locator('code.language-json').textContent(), JSON.stringify({changed: true}, null, 2));
+  assert.match(await firstGroup.locator('[data-group-part="finish"] .chips').innerText(), /alpha\/Updated/);
+  assert.deepEqual((await page.evaluate(() => window.highlightCalls)).sort(), [
+    data.events[0].detail.arguments.cmd, JSON.stringify({changed: true}, null, 2),
+  ].sort(), 'only changed events need highlighting');
+  await page.evaluate(() => { window.highlightCalls = []; });
+  await poll();
+  assert.deepEqual(await page.evaluate(() => window.highlightCalls), []);
+
+  await page.uncheck('#formatLogs');
+  assert.equal(await page.locator('#events > [data-key]').count(), 200);
+  const rawFinish = page.locator('[data-key="activity:event:2"] code');
+  assert.deepEqual(JSON.parse(await rawFinish.textContent()), data.events[1].detail);
+  await poll();
+  assert.deepEqual(await page.evaluate(() => window.highlightCalls), []);
+  await page.check('#formatLogs');
+  assert.equal(await firstGroup.locator('code.language-bash').textContent(), data.events[0].detail.arguments.cmd);
+  assert.ok((await page.evaluate(() => window.highlightCalls.length)) > 0, 'formatted markup is regenerated');
+  await page.evaluate(() => { window.highlightCalls = []; });
+  await poll();
+  assert.deepEqual(await page.evaluate(() => window.highlightCalls), []);
+
+  data.events = data.events.slice(0, 2);
+  await poll();
+  assert.equal(await page.evaluate(() => document.querySelector('#events')._eventMarkupCache.size), 2, 'evicted page events release cached markup');
+  data.events = [];
+  await poll();
+  assert.equal(await page.evaluate(() => document.querySelector('#events')._eventMarkupCache.size), 0);
+});
+
 test('JSON output is pretty printed while copying preserves the original data', async t => {
   const data = fixture();
   const output = ' {"html":"<img src=x>","items":[true,null,42]}\r\n';
