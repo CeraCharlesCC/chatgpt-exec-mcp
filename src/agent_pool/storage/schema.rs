@@ -135,7 +135,11 @@ pub(super) fn initialize(connection: &mut Connection) -> anyhow::Result<()> {
         }
     }
     transaction.execute_batch(
-        "CREATE TABLE IF NOT EXISTS delivery_receipts (
+        "CREATE INDEX IF NOT EXISTS messages_sender_member_id
+               ON messages(sender_member_id);
+             CREATE INDEX IF NOT EXISTS admin_messages_sender_member_id
+               ON admin_messages(sender_member_id);
+             CREATE TABLE IF NOT EXISTS delivery_receipts (
                cursor INTEGER PRIMARY KEY AUTOINCREMENT,
                member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
                message_id TEXT NOT NULL,
