@@ -11,6 +11,7 @@ mod response_delivery;
 pub mod server;
 pub mod session;
 pub mod session_id;
+mod shared_permissions;
 pub mod tools;
 #[cfg(unix)]
 pub mod transport;

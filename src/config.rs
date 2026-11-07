@@ -21,6 +21,7 @@ pub struct Config {
     pub view_image: bool,
     pub(crate) additional_instructions: Option<String>,
     pub(crate) child_env: ChildEnv,
+    pub(crate) shared_permissions: Option<crate::shared_permissions::SharedPermissions>,
 }
 
 /// One authenticated account per core/tunnel instance. Inbound request headers
@@ -73,6 +74,8 @@ struct FileConfig {
     view_image: bool,
     #[serde(default, deserialize_with = "present_agent_pool")]
     agent_pool: Option<FileAgentPoolConfig>,
+    #[serde(default, deserialize_with = "present_limit")]
+    shared_permissions: Option<crate::shared_permissions::FileSharedPermissions>,
     #[serde(default, deserialize_with = "present_path")]
     instructions_file: Option<PathBuf>,
     #[serde(default, deserialize_with = "present_limit")]
@@ -331,11 +334,29 @@ impl Config {
                 agent_name_allocation: agent_pool.agent_name_allocation,
             })
         }).transpose()?;
+        let shared_permissions = raw
+            .shared_permissions
+            .map(|policy| {
+                let mut private = vec![output_store_dir.clone()];
+                if let Some(pool) = &agent_pool {
+                    private.push(
+                        pool.database_path
+                            .parent()
+                            .context("agent pool path has no parent")?
+                            .to_owned(),
+                    );
+                }
+                crate::shared_permissions::SharedPermissions::validate(
+                    policy, base, &workspace, private,
+                )
+            })
+            .transpose()?;
         let config = Self {
             workspace,
             shell,
             output_store_dir,
             child_env,
+            shared_permissions,
             additional_instructions,
             max_sessions: raw.max_sessions.unwrap_or(6),
             session_idle_timeout: Duration::from_secs(raw.session_idle_timeout.unwrap_or(3600)),

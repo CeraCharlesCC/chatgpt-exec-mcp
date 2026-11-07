@@ -9,6 +9,9 @@ use chatgpt_exec_mcp::tools::WaitForExitArgs;
 use chatgpt_exec_mcp::tools::WriteStdinArgs;
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
+#[path = "process_manager/shared_permissions.rs"]
+mod shared_permissions;
 mod support;
 use support::{test_config, wait_for_captured_output};
 

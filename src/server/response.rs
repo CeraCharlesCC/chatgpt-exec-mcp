@@ -151,6 +151,9 @@ fn response_summary(response: &ExecResponse) -> String {
     if response.capture_error.is_some() {
         parts.push("capture_error=present".into());
     }
+    if response.permission_repair_error.is_some() {
+        parts.push("permission_repair_error=present".into());
+    }
     if let Some(output_ref) = response.output_ref.as_ref() {
         parts.push(format!("output_ref={}", output_ref.path));
     }

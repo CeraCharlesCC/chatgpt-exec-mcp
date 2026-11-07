@@ -223,6 +223,10 @@ pub struct ExecResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String", default)]
     pub capture_error: Option<String>,
+    /// Post-command shared permission repair failed; the command exit code is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", default)]
+    pub permission_repair_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "OutputRef", default)]
     pub output_ref: Option<OutputRef>,

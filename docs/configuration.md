@@ -62,6 +62,50 @@ unreferenced logs are removed when their session ends.
 `output_store_max_bytes` limits total stored output, including active captures.
 When full, capture stops and reports incomplete output; unexpired logs are kept.
 
+## Shared artifact permissions (Linux)
+
+Optional `shared_permissions` enables asynchronous, once-only permission repair
+after each command exits and output drains (including failure and interruption).
+It runs even if the client abandons its wait or never polls. A terminal response
+is published only after repair finishes; a short wait may return a session ID
+while repair is pending. The command exit code is preserved. Failures appear in
+`permission_repair_error` and the service log, separately from output capture errors.
+Without this setting core never repairs permissions.
+
+```json
+{
+  "shared_permissions": {
+    "roots": ["/workspace/project/target"],
+    "group_gid": 1002,
+    "exclude": ["/workspace/project/target/private"]
+  }
+}
+```
+
+Paths resolve relative to the config file. Roots must be nonempty, nonoverlapping
+directories strictly inside `workspace`; missing build directories are allowed.
+Existing root components must not be symlinks. `group_gid` must be a primary or
+supplementary service group. `exclude` defaults to an empty list and its paths
+must be inside configured roots. The output store
+and agent pool DB parent directory are always excluded, and cannot be roots.
+Configure only shared project/build paths; keep credentials and private state
+outside them or explicitly exclude their paths. No shell text is parsed to
+discover targets, and the whole workspace cannot be a root.
+
+Repair adds `g+rw` to regular files and `g+rwx,setgid` to directories owned by the
+service UID and configured GID. It preserves executable and unrelated mode bits,
+ownership, named ACL entries and default ACLs; access ACL group and mask entries
+are widened when necessary. Other owners/groups are untouched. Descriptor-based
+Linux traversal requires `/proc/self/fd`, never follows symlinks or crosses into
+another filesystem, and skips regular files with multiple hard links. Traversal
+and chmod failures are reported, with bounded error detail.
+
+Explicit `0600`/`0700` and copied source modes are repaired within these roots too.
+This is a completion hook: arbitrary children can remove group permissions during
+execution, and a long-lived shell is not repaired until it exits. Repair scans the
+configured roots for every session, so keep them small. Existing files owned by a
+different user still need an administrative repair or their owner's intervention.
+
 ## Child environment
 
 Use `inherit` to pass parent variables to children and `rules` to supply values
