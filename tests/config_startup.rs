@@ -6,49 +6,23 @@ fn config() -> Value {
     json!({"version": 1, "workspace": ".", "shell": "/bin/bash", "output_store_dir": "outputs",
         "child_env": {"inherit": [], "rules": []}})
 }
+
+#[test]
+fn removed_shared_permissions_setting_is_rejected() {
+    let mut value = config();
+    value["shared_permissions"] = json!({
+        "roots": ["target"],
+        "group_gid": unsafe { libc::getegid() },
+    });
+    rejected(&value.to_string(), &[], "config schema invalid");
+}
+
 fn command() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_chatgpt-exec-mcp"));
     cmd.env_clear().stdin(Stdio::null());
     cmd
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn shared_permissions_rejects_invalid_scope_group_and_null() {
-    let gid = unsafe { libc::getegid() };
-    for (policy, message) in [
-        (Value::Null, "config schema invalid"),
-        (json!({"roots": [], "group_gid": gid}), "nonempty roots"),
-        (
-            json!({"roots": ["."], "group_gid": gid}),
-            "strictly inside workspace",
-        ),
-        (
-            json!({"roots": ["../outside"], "group_gid": gid}),
-            "strictly inside workspace",
-        ),
-        (
-            json!({"roots": ["target", "target/nested"], "group_gid": gid}),
-            "must not overlap",
-        ),
-        (
-            json!({"roots": ["outputs"], "group_gid": gid}),
-            "excluded/private path",
-        ),
-        (
-            json!({"roots": ["target"], "group_gid": gid, "exclude": ["elsewhere"]}),
-            "within a configured root",
-        ),
-        (
-            json!({"roots": ["target"], "group_gid": u32::MAX}),
-            "must be a service group",
-        ),
-    ] {
-        let mut value = config();
-        value["shared_permissions"] = policy;
-        rejected(&value.to_string(), &[], message);
-    }
-}
 fn rejected(raw: &str, env: &[(&str, &str)], expected_error: &str) {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("config.json");

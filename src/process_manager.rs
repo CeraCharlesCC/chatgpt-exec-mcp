@@ -511,7 +511,6 @@ impl ProcessManager {
             spawned,
             output_store,
             postprocessing,
-            self.config.shared_permissions.clone(),
         );
         let lease = session.lease();
         state

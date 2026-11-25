@@ -95,9 +95,6 @@ pub struct Session {
     capture_failure_notify: Notify,
     stop_capture: AtomicBool,
     terminal_delivery: StdMutex<Option<TerminalDelivery>>,
-    finalization_done: AtomicBool,
-    finalization_notify: Notify,
-    permission_repair_error: StdMutex<Option<String>>,
     pub interaction_lock: Mutex<()>,
     last_used: StdMutex<Instant>,
     active_operations: AtomicUsize,
@@ -109,7 +106,6 @@ impl Session {
         spawned: SpawnedProcess,
         output_store: OutputStore,
         postprocessing: OutputPostprocessing,
-        shared_permissions: Option<crate::shared_permissions::SharedPermissions>,
     ) -> Arc<Self> {
         let SpawnedProcess {
             session: process,
@@ -137,9 +133,6 @@ impl Session {
             capture_failure_notify: Notify::new(),
             stop_capture: AtomicBool::new(false),
             terminal_delivery: StdMutex::new(None),
-            finalization_done: AtomicBool::new(shared_permissions.is_none()),
-            finalization_notify: Notify::new(),
-            permission_repair_error: StdMutex::new(None),
             interaction_lock: Mutex::new(()),
             last_used: StdMutex::new(now),
             active_operations: AtomicUsize::new(0),
@@ -159,7 +152,7 @@ impl Session {
             capture_tx,
             CaptureStream::Stderr,
         );
-        Self::spawn_exit_reader(Arc::clone(&session), exit_rx, shared_permissions);
+        Self::spawn_exit_reader(Arc::clone(&session), exit_rx);
         session
     }
 
@@ -274,11 +267,7 @@ impl Session {
         }
     }
 
-    fn spawn_exit_reader(
-        session: Arc<Self>,
-        receiver: oneshot::Receiver<i32>,
-        shared_permissions: Option<crate::shared_permissions::SharedPermissions>,
-    ) {
+    fn spawn_exit_reader(session: Arc<Self>, receiver: oneshot::Receiver<i32>) {
         tokio::spawn(async move {
             let code = receiver.await.unwrap_or(-1);
             if let Ok(mut stored) = session.exit_code.lock() {
@@ -288,25 +277,6 @@ impl Session {
             session.exit_notify.notify_waiters();
             session.output_notify.notify_waiters();
             session.capture_done_notify.notify_waiters();
-            if let Some(policy) = shared_permissions {
-                // This task owns finalization independently of client waits,
-                // cancellation and output polling. Exit alone is not terminal.
-                session.settle_after_wait().await;
-                let result = tokio::task::spawn_blocking(move || policy.repair())
-                    .await
-                    .map_err(|error| format!("shared permission repair task failed: {error}"))
-                    .and_then(|result| result);
-                if let Err(error) = result {
-                    eprintln!("session {}: {error}", session.id);
-                    *session
-                        .permission_repair_error
-                        .lock()
-                        .expect("permission repair lock poisoned") = Some(error);
-                }
-                session.finalization_done.store(true, Ordering::SeqCst);
-                session.finalization_notify.notify_waiters();
-                session.output_notify.notify_waiters();
-            }
         });
     }
 
@@ -385,32 +355,11 @@ impl Session {
     }
 
     pub fn is_capture_complete(&self) -> bool {
-        self.finalization_done.load(Ordering::SeqCst)
-            && self.terminal_reason().is_none()
-            && self.is_exited()
-            && self.capture_tasks_done()
+        self.terminal_reason().is_none() && self.is_exited() && self.capture_tasks_done()
     }
 
     pub fn is_terminal(&self) -> bool {
-        self.finalization_done.load(Ordering::SeqCst)
-            && (self.terminal_reason().is_some() || self.is_capture_complete())
-    }
-
-    pub(crate) fn permission_repair_error(&self) -> Option<String> {
-        self.permission_repair_error
-            .lock()
-            .expect("permission repair lock poisoned")
-            .clone()
-    }
-
-    async fn wait_for_finalization(&self) {
-        loop {
-            let notified = self.finalization_notify.notified();
-            if self.finalization_done.load(Ordering::SeqCst) {
-                return;
-            }
-            notified.await;
-        }
+        self.terminal_reason().is_some() || self.is_capture_complete()
     }
 
     pub(crate) fn terminal_delivery(&self) -> Option<TerminalDelivery> {
@@ -467,7 +416,6 @@ impl Session {
     }
 
     pub async fn wait_until_exit_or_timeout(&self, duration: Duration) {
-        let deadline = tokio::time::Instant::now() + duration;
         if !self.is_exited() && self.capture_error().is_none() {
             let exit = self.exit_notify.notified();
             let capture_failure = self.capture_failure_notify.notified();
@@ -485,9 +433,6 @@ impl Session {
             }
         }
         self.settle_after_wait().await;
-        if self.is_exited() {
-            let _ = tokio::time::timeout_at(deadline, self.wait_for_finalization()).await;
-        }
     }
 
     pub async fn wait_for_activity(&self, baseline: u64, duration: Duration) {
@@ -519,9 +464,6 @@ impl Session {
             }
         }
         self.settle_after_wait().await;
-        if self.is_exited() {
-            let _ = tokio::time::timeout_at(deadline, self.wait_for_finalization()).await;
-        }
     }
 
     async fn settle_after_wait(&self) {
@@ -656,7 +598,6 @@ impl Session {
             self.wait_for_exit(FORCE_DRAIN_TIMEOUT).await;
             let _ = self.wait_for_capture_tasks(FORCE_DRAIN_TIMEOUT).await;
         }
-        self.wait_for_finalization().await;
     }
 
     pub async fn terminate_and_seal_incomplete(&self, default_reason: &str) -> io::Result<()> {
@@ -674,50 +615,4 @@ fn lock_output_store(
     store
         .lock()
         .map_err(|_| io::Error::other("output store lock poisoned"))
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn terminal_state_never_bypasses_pending_finalization() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = crate::output_store::OutputStoreManager::open(
-            &temp.path().join("outputs"),
-            Duration::from_secs(60),
-            1024,
-        )
-        .unwrap();
-        let spawned = codex_utils_pty::spawn_pipe_process(
-            "/bin/bash",
-            &["-c".into(), "exit 0".into()],
-            temp.path(),
-            &std::collections::HashMap::new(),
-            &None,
-            &[],
-        )
-        .await
-        .unwrap();
-        let session = Session::new(
-            SessionId::parse("test-session").unwrap(),
-            spawned,
-            store.create_artifact().unwrap(),
-            OutputPostprocessing::default(),
-            None,
-        );
-        session
-            .wait_until_exit_or_timeout(Duration::from_secs(5))
-            .await;
-        assert!(session.is_capture_complete());
-        session.finalization_done.store(false, Ordering::SeqCst);
-        // Both the reader flag and ProcessHandle.has_exited are already true.
-        assert!(session.is_exited());
-        assert!(!session.is_capture_complete());
-        assert!(!session.is_terminal());
-        session.mark_forced_incomplete("capture failure must also wait for repair");
-        assert!(!session.is_terminal());
-        session.finalization_done.store(true, Ordering::SeqCst);
-        assert!(session.is_terminal());
-    }
 }
