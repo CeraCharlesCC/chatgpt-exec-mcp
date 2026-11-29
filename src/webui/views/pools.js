@@ -23,12 +23,32 @@ export function renderPools(state) {
     updateTimes(root);
   }
   renderTargets(state);
+  renderAssignmentSuggestions(state);
 }
 export function renderTargets(state) {
   const pools = state.data?.pools || [], ps = $('#poolSelect'), ts = $('#targetSelect');
   syncOptions(ps, pools.map(p => ({value: p.name, label: p.name})), ps.value);
   const p = pools.find(x => x.name === ps.value);
   syncOptions(ts, ['global', ...(p?.agents || []).map(a => a.agent)].map(value => ({value, label: value})), ts.value);
+}
+
+function renderAssignmentSuggestions(state) {
+  const pools = new Set((state.data?.pools || []).map(pool => pool.name));
+  const sessions = new Set();
+  for (const pool of state.data?.pools || []) {
+    for (const agent of pool.agents) sessions.add(agent.session);
+  }
+  for (const event of [...(state.data?.events || []), ...(state.data?.correlated_events || [])]) {
+    if (event.session) sessions.add(event.session);
+  }
+  for (const [id, values] of [['assignPoolSuggestions', pools], ['assignSessionSuggestions', sessions]]) {
+    const list = $(`#${id}`);
+    list.replaceChildren(...[...values].filter(Boolean).sort().map(value => {
+      const option = document.createElement('option');
+      option.value = value;
+      return option;
+    }));
+  }
 }
 
 export function bindPools({state, terminate, selectPool}) {

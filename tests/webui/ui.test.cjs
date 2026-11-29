@@ -143,6 +143,46 @@ test('polls preserve nested scroll, focus and working pool/send interactions', a
   assert.deepEqual(await page.locator('#targetSelect option').evaluateAll(nodes => nodes.map(node => node.value)), ['global', 'Alice']);
 });
 
+test('manual assignment suggests known sessions and confirms replacing a session identity', async t => {
+  const {page, data, poll} = await open(t);
+  await poll();
+  assert.deepEqual(await page.locator('#assignSessionSuggestions option').evaluateAll(nodes => nodes.map(node => node.value)),
+    ['chat-alpha', 'chat-beta', 'chat-bob', 'old-chat']);
+  await page.fill('#assignPool', 'alpha');
+  await page.fill('#assignSession', 'chat-alpha');
+  await page.fill('#assignAgent', 'Analyst');
+
+  let assigned;
+  await page.route('**/_admin/api/assign', route => {
+    assert.equal(route.request().headers()['x-webui-csrf-token'], 'browser-test-csrf-token');
+    assert.equal(route.request().headers()['content-type'], 'application/json');
+    assigned = route.request().postDataJSON();
+    return route.fulfill({json: {created: false, replaced: true}});
+  });
+  page.once('dialog', dialog => dialog.accept());
+  await page.click('#assign');
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('Reassigned session'));
+  assert.deepEqual(assigned, {
+    pool: 'alpha', agent: 'Analyst', session: 'chat-alpha', replace_existing: true,
+  });
+  assert.equal(await page.inputValue('#assignPool'), 'alpha');
+  assert.equal(await page.inputValue('#assignSession'), 'chat-alpha');
+  assert.equal(await page.inputValue('#assignAgent'), 'Analyst');
+
+  await page.unroute('**/_admin/api/assign');
+  await page.fill('#assignSession', 'new-session');
+  let created;
+  await page.route('**/_admin/api/assign', route => {
+    created = route.request().postDataJSON();
+    return route.fulfill({json: {created: true, replaced: false}});
+  });
+  await page.click('#assign');
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('Assigned alpha/Analyst'));
+  assert.deepEqual(created, {
+    pool: 'alpha', agent: 'Analyst', session: 'new-session', replace_existing: false,
+  });
+});
+
 test('admin ACK keeps the message visible across polls and browser reloads', async t => {
   const {page, data, poll} = await open(t);
   data.admin_messages.push({...data.admin_messages[0], message_id: 'inbox-2', message: 'still unread'});

@@ -464,6 +464,134 @@ fn automatic_names_exhaust_leave_reuse_and_failed_join_rolls_back() {
     );
 }
 
+#[tokio::test]
+async fn admin_assignment_creates_and_renames_membership_without_dropping_inbox() {
+    let (_directory, store) = store();
+    let mut changes = store.coordinator.notification_sender().subscribe();
+
+    let created = store
+        .admin_assign("owner", "research", "alice", "session-a", false)
+        .unwrap();
+    assert!(created.created);
+    assert!(!created.replaced);
+    tokio::time::timeout(Duration::from_secs(1), changes.changed())
+        .await
+        .expect("manual join did not notify membership waiters")
+        .unwrap();
+    assert_eq!(
+        store
+            .members(
+                "owner",
+                PoolMembersArgs {
+                    pool: "research".into(),
+                },
+                Some("session-a"),
+            )
+            .unwrap()
+            .self_agent
+            .as_deref(),
+        Some("alice")
+    );
+
+    store
+        .admin_send("owner", "research", "alice", "queued before rename")
+        .unwrap();
+    assert!(
+        store
+            .admin_assign("owner", "research", "bob", "session-a", false)
+            .is_err()
+    );
+
+    let replaced = store
+        .admin_assign("owner", "research", "bob", "session-a", true)
+        .unwrap();
+    assert!(!replaced.created);
+    assert!(replaced.replaced);
+    tokio::time::timeout(Duration::from_secs(1), changes.changed())
+        .await
+        .expect("manual rename did not notify membership waiters")
+        .unwrap();
+    let identities = store
+        .identities_for_session("owner", Some("session-a"))
+        .unwrap();
+    assert_eq!(identities.len(), 1);
+    assert_eq!(identities[0].pool, "research");
+    assert_eq!(identities[0].agent, "bob");
+
+    // Updating the row in place keeps its queued inbox and receipt identity.
+    let turn = store.start_tool("owner", Some("session-a")).await.unwrap();
+    let communications = store
+        .finish_tool_turn("owner", Some("session-a"), turn.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(communications.messages.len(), 1);
+    assert_eq!(communications.messages[0].message, "queued before rename");
+
+    let unchanged = store
+        .admin_assign("owner", "research", "bob", "session-a", false)
+        .unwrap();
+    assert!(!unchanged.created);
+    assert!(!unchanged.replaced);
+
+    store
+        .admin_assign("owner", "research", "carol", "session-b", false)
+        .unwrap();
+    assert!(
+        store
+            .admin_assign("owner", "research", "carol", "session-a", true)
+            .is_err()
+    );
+    assert!(
+        store
+            .admin_assign("owner", "research", "global", "session-c", false)
+            .is_err()
+    );
+    assert!(
+        store
+            .admin_assign("owner", "research", "admin", "session-c", false)
+            .is_err()
+    );
+    assert!(
+        store
+            .admin_assign("owner", "research", "dave", "", false)
+            .is_err()
+    );
+
+    // A manually selected dictionary name is remembered for a later rejoin.
+    store
+        .send("owner", leave("research"), Some("session-a"))
+        .unwrap();
+    assert_eq!(
+        store
+            .send(
+                "owner",
+                send("research", "global", "rejoin"),
+                Some("session-a")
+            )
+            .unwrap()
+            .assigned_agent
+            .as_deref(),
+        Some("bob")
+    );
+
+    let (_directory, round_robin) = store_with_allocation(AgentNameAllocation::RoundRobin);
+    round_robin
+        .admin_assign("owner", "round-robin", "bob", "manual-session", false)
+        .unwrap();
+    assert_eq!(
+        round_robin
+            .send(
+                "owner",
+                send("round-robin", "global", "next"),
+                Some("automatic-session"),
+            )
+            .unwrap()
+            .assigned_agent
+            .as_deref(),
+        Some("carol")
+    );
+}
+
 #[test]
 fn default_name_allocation_reuses_first_available_gap() {
     let (_directory, store) = store();

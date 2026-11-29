@@ -13,7 +13,8 @@ recoverable logs, optional agent pools, and a loopback-only debugging WebUI.
 - Recover full logs when command output is too large for a tool response.
 - Exchange messages between cooperating agents with optional persistent pools.
 - Serve MCP over stdio or a Unix socket.
-- Inspect recent MCP activity and pool state with an optional local WebUI.
+- Inspect recent MCP activity, assign agent identities to chat sessions, and
+  administer pools with an optional local WebUI.
 
 ## Install
 

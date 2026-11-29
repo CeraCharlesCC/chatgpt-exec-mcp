@@ -173,6 +173,16 @@ struct TerminateResponse {
     terminated: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssignRequest {
+    pool: String,
+    agent: String,
+    session: String,
+    #[serde(default)]
+    replace_existing: bool,
+}
+
 pub fn router(state: WebUiState) -> Router {
     Router::new()
         .route("/", get(index))
@@ -183,6 +193,7 @@ pub fn router(state: WebUiState) -> Router {
         .route("/_admin/api/ack", post(ack))
         .route("/_admin/api/clear", post(clear))
         .route("/_admin/api/terminate", post(terminate))
+        .route("/_admin/api/assign", post(assign))
         .with_state(state)
 }
 
@@ -477,6 +488,45 @@ async fn terminate(
         json!({"pool": request.pool, "agent": request.agent, "terminated": terminated}),
     );
     json_response(StatusCode::OK, &TerminateResponse { terminated })
+}
+
+async fn assign(
+    State(state): State<WebUiState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, WebError> {
+    validate_admin_post(&state, &headers)?;
+    let request: AssignRequest = serde_json::from_slice(&body)
+        .map_err(|error| WebError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
+    let context = state.pool_context()?;
+    let result = context
+        .store()
+        .admin_assign_async(
+            context.principal(),
+            &request.pool,
+            &request.agent,
+            &request.session,
+            request.replace_existing,
+        )
+        .await
+        .map_err(pool_error)?;
+    state.activity.emit(
+        "admin.membership.assign",
+        if result.replaced { "warn" } else { "info" },
+        Some(&request.session),
+        vec![AgentIdentity {
+            pool: request.pool.clone(),
+            agent: request.agent.clone(),
+        }],
+        json!({
+            "pool": request.pool,
+            "agent": request.agent,
+            "session": request.session,
+            "created": result.created,
+            "replaced": result.replaced,
+        }),
+    );
+    json_response(StatusCode::OK, &result)
 }
 
 fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Result<Response, WebError> {

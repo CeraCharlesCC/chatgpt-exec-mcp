@@ -1,6 +1,6 @@
 import { $, clearSelection, setPointerTarget, clearPointerTarget, hasPointerTarget } from './dom.js';
 import { state, attachPaginationState } from './state.js';
-import { fetchSnapshot, setCsrfToken, sendAdminMessage, terminateAgent, ackAdminMessage, clearAdminHistory } from './api.js';
+import { fetchSnapshot, setCsrfToken, sendAdminMessage, terminateAgent, assignAgent, ackAdminMessage, clearAdminHistory } from './api.js';
 import { createActivityController } from './controllers/activity.js';
 import { createInboxController } from './controllers/inbox.js';
 import { toast, setCover, connection, bindMenu } from './views/menu.js';
@@ -61,6 +61,26 @@ async function terminate(pool, agent) {
     const r = await terminateAgent(pool, agent);
     if (!r.ok) throw new Error(await r.text());
     toast('Membership terminated');
+    await refresh();
+  } catch (e) { toast(e.message, true); }
+}
+async function assign() {
+  const pool = $('#assignPool').value.trim();
+  const agent = $('#assignAgent').value.trim();
+  const session = $('#assignSession').value;
+  if (!pool || !agent || !session.trim()) return toast('Pool, agent name and chat session are required', true);
+  const existing = (state.data?.pools || []).find(item => item.name === pool)?.agents
+    .find(item => item.session === session);
+  const replaceExisting = Boolean(existing && existing.agent !== agent);
+  if (replaceExisting && !confirm(
+    `Replace ${pool}/${existing.agent} with ${pool}/${agent} for this session? Pending messages and delivery receipts will remain attached.`
+  )) return;
+  try {
+    const r = await assignAgent(pool, agent, session, replaceExisting);
+    if (!r.ok) throw new Error(await r.text());
+    const result = await r.json();
+    toast(result.replaced ? `Reassigned session to ${pool}/${agent}` :
+      result.created ? `Assigned ${pool}/${agent}` : `Refreshed ${pool}/${agent}`);
     await refresh();
   } catch (e) { toast(e.message, true); }
 }
@@ -146,6 +166,7 @@ bindPools({state, terminate, selectPool});
 bindInbox({ackMessage, changePage});
 bindActivity({state, render, selectPool, toast, changeActivityPage});
 $('#send').onclick = send;
+$('#assign').onclick = assign;
 function selectPool(pool) {
   clearSelection();
   state.pool = pool;

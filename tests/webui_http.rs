@@ -378,6 +378,10 @@ async fn disabled_pool_snapshot_keeps_activity_and_rejects_controls() {
             json!({"pool":"team", "target":"Alice", "message":"hello"}),
         ),
         ("terminate", json!({"pool":"team", "agent":"Alice"})),
+        (
+            "assign",
+            json!({"pool":"team", "agent":"Alice", "session":"session"}),
+        ),
         ("ack", json!({"message_id":"msg_example"})),
     ] {
         assert_eq!(
@@ -707,6 +711,10 @@ async fn admin_posts_require_same_origin_loopback_host_json_and_csrf_token() {
         ("ack", json!({"message_id":message_id})),
         ("clear", json!({})),
         ("terminate", json!({"pool":"team", "agent":"Alice"})),
+        (
+            "assign",
+            json!({"pool":"team", "agent":"Alice", "session":"session-a"}),
+        ),
     ] {
         let uri = format!("{}/_admin/api/{endpoint}", server.url);
         let body = body.to_string();
@@ -1263,6 +1271,136 @@ async fn handlers_scope_snapshot_send_ack_and_termination_to_principal() {
             "admin.membership.terminate"
         ]
     );
+}
+
+#[tokio::test]
+async fn webui_assigns_memberships_to_sessions_and_preserves_messages_on_replacement() {
+    let workspace = TempDir::new().unwrap();
+    let store = Arc::new(
+        AgentPoolStore::open_with_names(
+            &workspace.path().join("private/pool.sqlite"),
+            Duration::from_secs(60),
+            vec!["Alice".into(), "Bob".into()],
+        )
+        .unwrap(),
+    );
+    let activity = Arc::new(ActivityHub::new(20));
+    let server = Dashboard::start(
+        WebUiState::for_principal(store.clone(), "account-a".into(), activity).unwrap(),
+    )
+    .await;
+
+    assert_eq!(
+        server
+            .post(
+                "assign",
+                json!({"pool":"research", "agent":"Analyst", "session":"session-a"}),
+                StatusCode::OK,
+            )
+            .await,
+        json!({"created":true, "replaced":false})
+    );
+    assert_eq!(
+        server.snapshot().await["pools"][0]["agents"][0]["session"],
+        "session-a"
+    );
+    assert_eq!(
+        store
+            .members(
+                "account-a",
+                chatgpt_exec_mcp::agent_pool::PoolMembersArgs {
+                    pool: "research".into(),
+                },
+                Some("session-a"),
+            )
+            .unwrap()
+            .self_agent
+            .as_deref(),
+        Some("Analyst")
+    );
+
+    store
+        .admin_send("account-a", "research", "Analyst", "keep this message")
+        .unwrap();
+    server
+        .post(
+            "assign",
+            json!({"pool":"research", "agent":"Reviewer", "session":"session-a"}),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    assert_eq!(
+        server
+            .post(
+                "assign",
+                json!({"pool":"research", "agent":"Reviewer", "session":"session-a", "replace_existing":true}),
+                StatusCode::OK,
+            )
+            .await,
+        json!({"created":false, "replaced":true})
+    );
+    assert_eq!(
+        store
+            .identities_for_session("account-a", Some("session-a"))
+            .unwrap()[0]
+            .agent,
+        "Reviewer"
+    );
+    let turn = store
+        .start_tool("account-a", Some("session-a"))
+        .await
+        .unwrap();
+    let communications = store
+        .finish_tool_turn("account-a", Some("session-a"), turn.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(communications.messages.len(), 1);
+    assert_eq!(communications.messages[0].message, "keep this message");
+
+    assert_eq!(
+        server
+            .post(
+                "assign",
+                json!({"pool":"research", "agent":"Reviewer", "session":"session-a"}),
+                StatusCode::OK,
+            )
+            .await,
+        json!({"created":false, "replaced":false})
+    );
+    server
+        .post(
+            "assign",
+            json!({"pool":"research", "agent":"Alice", "session":"session-b", "extra":true}),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    server
+        .post(
+            "assign",
+            json!({"pool":"research", "agent":"Alice", "session":""}),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    server
+        .post(
+            "assign",
+            json!({"pool":"research", "agent":"Reviewer", "session":"session-b"}),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+
+    let events = server.snapshot().await["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["kind"], "admin.membership.assign");
+    assert_eq!(events[0]["session"], "session-a");
+    assert_eq!(events[0]["agents"][0]["agent"], "Analyst");
+    assert_eq!(events[1]["agents"][0]["agent"], "Reviewer");
+    assert_eq!(events[0]["detail"]["replaced"], false);
+    assert_eq!(events[1]["detail"]["replaced"], true);
+    assert_eq!(events[2]["detail"]["created"], false);
 }
 
 #[test]

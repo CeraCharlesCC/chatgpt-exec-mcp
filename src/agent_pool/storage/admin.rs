@@ -2,17 +2,161 @@
 
 use super::membership::cleanup;
 use rmcp::ErrorData as McpError;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::agent_pool::{
-    ADMIN_AGENT, AdminMember, AdminMessage, AdminMessagesPage, PoolSendResult, invalid, now_ms,
-    storage_error, validate_name,
+    ADMIN_AGENT, AdminAssignResult, AdminMember, AdminMessage, AdminMessagesPage, PoolSendResult,
+    invalid, now_ms, storage_error, validate_name, validate_session,
 };
 
 use super::{MAX_MESSAGE_BYTES, MemberMessage, Mutation, MutationEffect, PoolStorage};
 
 impl PoolStorage {
+    pub(in crate::agent_pool) fn admin_assign(
+        &self,
+        principal: &str,
+        pool: &str,
+        agent: &str,
+        session: &str,
+        replace_existing: bool,
+    ) -> Result<Mutation<AdminAssignResult>, McpError> {
+        validate_name(principal, "principal")?;
+        validate_name(pool, "pool")?;
+        validate_name(agent, "agent")?;
+        validate_session(session)?;
+        if matches!(agent, "global" | ADMIN_AGENT) {
+            return Err(invalid("agent name is reserved"));
+        }
+
+        let now = now_ms();
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction().map_err(|_| storage_error())?;
+        cleanup(&transaction, now)?;
+        // A bounded global cleanup may not have reached this session yet.
+        transaction
+            .execute(
+                "DELETE FROM members WHERE principal=?1 AND pool=?2 AND session=?3
+                   AND expires<=?4",
+                params![principal, pool, session, now],
+            )
+            .map_err(|_| storage_error())?;
+
+        let current: Option<(i64, String)> = transaction
+            .query_row(
+                "SELECT id,agent FROM members
+                 WHERE principal=?1 AND pool=?2 AND session=?3 AND expires>?4",
+                params![principal, pool, session, now],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| storage_error())?;
+        if current
+            .as_ref()
+            .is_some_and(|(_, current_agent)| current_agent != agent)
+            && !replace_existing
+        {
+            return Err(invalid(
+                "session already has a different membership in this pool; explicit replacement is required",
+            ));
+        }
+
+        let occupied: Option<(String, i64)> = transaction
+            .query_row(
+                "SELECT session,expires FROM members
+                 WHERE principal=?1 AND pool=?2 AND agent=?3",
+                params![principal, pool, agent],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| storage_error())?;
+        if let Some((owner_session, expires)) = occupied {
+            if expires <= now {
+                transaction
+                    .execute(
+                        "DELETE FROM members WHERE principal=?1 AND pool=?2 AND agent=?3",
+                        params![principal, pool, agent],
+                    )
+                    .map_err(|_| storage_error())?;
+            } else if owner_session != session {
+                return Err(invalid(
+                    "agent name is already active for another session in this pool",
+                ));
+            }
+        }
+
+        let (created, replaced, effect) = match current {
+            Some((member_id, current_agent)) if current_agent == agent => {
+                transaction
+                    .execute(
+                        "UPDATE members SET expires=?2,last_seen=?3 WHERE id=?1",
+                        params![member_id, now + self.lease_ttl_ms, now],
+                    )
+                    .map_err(|_| storage_error())?;
+                (false, false, MutationEffect::Wake)
+            }
+            Some((member_id, _)) => {
+                transaction
+                    .execute(
+                        "UPDATE members SET agent=?2,expires=?3,last_seen=?4 WHERE id=?1",
+                        params![member_id, agent, now + self.lease_ttl_ms, now],
+                    )
+                    .map_err(|_| storage_error())?;
+                transaction
+                    .execute(
+                        "INSERT INTO pool_revisions(principal,pool,revision) VALUES(?1,?2,1)
+                         ON CONFLICT(principal,pool) DO UPDATE SET revision=revision+1",
+                        params![principal, pool],
+                    )
+                    .map_err(|_| storage_error())?;
+                (false, true, MutationEffect::MembershipChanged)
+            }
+            None => {
+                transaction
+                    .execute(
+                        "INSERT INTO members(principal,pool,agent,session,expires,last_seen)
+                         VALUES(?1,?2,?3,?4,?5,?6)",
+                        params![
+                            principal,
+                            pool,
+                            agent,
+                            session,
+                            now + self.lease_ttl_ms,
+                            now
+                        ],
+                    )
+                    .map_err(|_| storage_error())?;
+                (true, false, MutationEffect::MembershipChanged)
+            }
+        };
+
+        // Match the regular join's lock order (SQLite, then allocation state).
+        // Manual names in the configured dictionary become this session's
+        // preferred name and advance round-robin from that explicit choice.
+        let name_index = self.agent_names.iter().position(|name| name == agent);
+        let mut allocation = self
+            .name_allocation_state
+            .lock()
+            .map_err(|_| storage_error())?;
+        transaction.commit().map_err(|_| storage_error())?;
+        if let Some(index) = name_index {
+            allocation.remember(
+                (principal.to_owned(), pool.to_owned(), session.to_owned()),
+                index,
+            );
+            if created || replaced {
+                allocation
+                    .cursors
+                    .insert((principal.to_owned(), pool.to_owned()), index);
+            }
+        }
+
+        Ok(Mutation::new(
+            AdminAssignResult { created, replaced },
+            effect,
+        ))
+    }
+
     pub(in crate::agent_pool) fn admin_members(
         &self,
         principal: &str,

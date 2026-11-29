@@ -221,6 +221,14 @@ pub struct AdminMember {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct AdminAssignResult {
+    /// A new membership was created for this session and pool.
+    pub created: bool,
+    /// An existing membership for this session was renamed.
+    pub replaced: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct AdminMessage {
     pub message_id: String,
     pub pool: String,

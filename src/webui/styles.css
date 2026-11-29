@@ -300,6 +300,21 @@ input:focus,select:focus,textarea:focus {
   background:#2ea043;
   border-color:#3fb950
 }
+.assign-btn {
+  width:100%;
+  border-color:#1f6feb;
+  background:#1f4f8f;
+  font-weight:600
+}
+.assign-btn:hover {
+  background:#1f6feb;
+  border-color:#388bfd
+}
+.form-hint {
+  color:var(--muted);
+  font-size:11px;
+  margin:0 0 10px
+}
 .inbox {
   max-height:40vh;
   overflow:auto

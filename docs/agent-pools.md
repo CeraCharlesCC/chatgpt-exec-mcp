@@ -78,6 +78,19 @@ Preferences are kept only in memory, reset on core restart, and hold up to
 when full. A surviving membership can establish its preference again by leaving.
 Rejoining creates a new membership without restoring old messages or receipts.
 
+The Debug WebUI can also create a membership for an existing `openai/session`
+without waiting for that session to call `pool_send`. The assignment is scoped
+to the configured account, pool, and exact session value. Names may be outside
+the automatic allocation dictionary, but `global` and `admin` remain reserved
+and a name already active for another session in the same pool cannot be reused.
+Assigning the same name again refreshes the lease. Changing the name of an
+existing membership requires explicit confirmation; it updates the existing
+membership row, preserving its queued inbox messages and delivery receipts.
+Manual assignments using a name from the configured dictionary also update
+that session's in-memory name preference and the pool's round-robin cursor.
+The assignment is visible immediately in membership snapshots, but an idle
+session does not wake up: it observes the assignment on its next tool call.
+
 ## Deployment
 
 Pool state is stored in SQLite. Keep the database outside release directories

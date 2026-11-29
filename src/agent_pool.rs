@@ -1,7 +1,9 @@
 //! Durable account-scoped cooperative agent pools.
 //!
-//! Membership is bound to `_meta["openai/session"]` on the first `pool_send`.
-//! Agent names are allocated automatically from the configured dictionary.
+//! Membership normally binds to `_meta["openai/session"]` on the first `pool_send`,
+//! but an administrator can pre-assign a membership to a known session.
+//! Automatic joins allocate names from the configured dictionary; administrators
+//! can also assign an explicit identity to a known session from the WebUI.
 //! Ordinary tool activity refreshes the membership lease and piggybacks queued
 //! peer messages and offered receipts. A subsequent non-overlapping tool call
 //! retires previous offers. This is implicit retirement, not proof that a
@@ -27,10 +29,10 @@ mod test_support;
 pub use coordinator::SessionTurn;
 use coordinator::{ChangeNotifier, PoolCoordinator};
 pub use protocol::{
-    AdminMember, AdminMessage, AdminMessagesPage, AgentIdentity, Communications, DeliveryReceipt,
-    MessageRecord, PeerMessage, PoolAction, PoolMembersArgs, PoolMembersResult, PoolSendArgs,
-    PoolSendResult, PoolWaitArgs, PoolWaitOutcome, PoolWaitReason, PoolWaitResult, ReceiptRecord,
-    ReceiptStatus,
+    AdminAssignResult, AdminMember, AdminMessage, AdminMessagesPage, AgentIdentity, Communications,
+    DeliveryReceipt, MessageRecord, PeerMessage, PoolAction, PoolMembersArgs, PoolMembersResult,
+    PoolSendArgs, PoolSendResult, PoolWaitArgs, PoolWaitOutcome, PoolWaitReason, PoolWaitResult,
+    ReceiptRecord, ReceiptStatus,
 };
 use storage::{MutationEffect, PoolStorage};
 
@@ -275,6 +277,51 @@ impl AgentPoolStore {
         })
         .await?;
         Ok(result)
+    }
+
+    /// Assign a chosen identity to a session without requiring an MCP call.
+    /// Replacing an existing name is explicit and preserves that membership's
+    /// queued messages and delivery receipts.
+    pub fn admin_assign(
+        &self,
+        principal: &str,
+        pool: &str,
+        agent: &str,
+        session: &str,
+        replace_existing: bool,
+    ) -> Result<AdminAssignResult, McpError> {
+        let mutation =
+            self.storage
+                .admin_assign(principal, pool, agent, session, replace_existing)?;
+        notify_after_commit(
+            &self.coordinator.notification_sender(),
+            principal,
+            Some(pool),
+            mutation.effect,
+        );
+        Ok(mutation.value)
+    }
+
+    pub async fn admin_assign_async(
+        &self,
+        principal: &str,
+        pool: &str,
+        agent: &str,
+        session: &str,
+        replace_existing: bool,
+    ) -> Result<AdminAssignResult, McpError> {
+        let principal = principal.to_owned();
+        let pool = pool.to_owned();
+        let agent = agent.to_owned();
+        let session = session.to_owned();
+        let notifications = self.coordinator.notification_sender();
+        blocking_storage(Arc::clone(&self.storage), move |storage| {
+            let mutation =
+                storage.admin_assign(&principal, &pool, &agent, &session, replace_existing)?;
+            notify_after_commit(&notifications, &principal, Some(&pool), mutation.effect);
+            Ok(mutation.value)
+        })
+        .await
     }
 
     pub fn admin_terminate(
