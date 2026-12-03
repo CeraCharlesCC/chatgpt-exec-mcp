@@ -1128,6 +1128,25 @@ test('formatted tools separate commands, arguments, results and errors safely in
   }
 });
 
+test('display preferences survive a page reload', async t => {
+  const {page} = await open(t);
+  await page.check('#wrapLogs');
+  await page.check('#groupTools');
+  await page.uncheck('#formatLogs');
+
+  await page.reload();
+  await page.waitForFunction(() => document.querySelector('#status').textContent.includes('vtest'));
+
+  assert.equal(await page.isChecked('#formatLogs'), false);
+  assert.equal(await page.isChecked('#wrapLogs'), true);
+  assert.equal(await page.isChecked('#groupTools'), true);
+  assert.equal(await page.locator('#groupTools').isDisabled(), true);
+  assert.equal(await page.locator('#events').evaluate(node => node.classList.contains('wrap')), true);
+
+  await page.check('#formatLogs');
+  assert.equal(await page.locator('#events [data-key]').count(), 7);
+});
+
 test('200 unchanged events reuse markup without repeating highlighting and invalidate changed inputs', async t => {
   const data = fixture(), [start, finish] = data.events;
   data.events = Array.from({length: 100}, (_, i) => [

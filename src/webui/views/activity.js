@@ -1,4 +1,5 @@
 import { $, esc, interacting, syncList, time, syncOptions, clearSelection } from '../dom.js';
+import { saveDisplayPreferences } from '../state.js';
 import { eventPools, isMessageEvent, eventIdentities, pageEventContext, eventStartId, eventTool } from '../model/events.js';
 import { messages } from '../model/messages.js';
 import { toolDetail, handleCodeAction } from './tool-output.js';
@@ -92,6 +93,7 @@ function updateMessage(node, html) {
 }
 export function renderEvents(state) {
   const root = $('#events'), events = state.data?.events || [];
+  root.classList.toggle('wrap', state.wrap);
   $('#activityPagination').hidden = !state.data ||
     (state.activityPageIndex === 0 && state.activityNextBeforeId === null);
   $('#activityPageLabel').textContent = `Page ${state.activityPageIndex + 1}${state.activityLoading ? ' · loading…' : ''}`;
@@ -144,15 +146,19 @@ export function renderEvents(state) {
 }
 
 export function bindActivity({state, render, selectPool, toast, changeActivityPage}) {
+  $('#formatLogs').checked = state.format;
+  $('#wrapLogs').checked = state.wrap;
+  $('#groupTools').checked = state.group;
+  $('#events').classList.toggle('wrap', state.wrap);
   $('#activityNewer').onclick = () => changeActivityPage(-1);
   $('#activityOlder').onclick = () => changeActivityPage(1);
   $('#activityFilter').onchange = event => { state.filter = event.target.value; clearSelection(); renderEvents(state); };
   $('#activityPool').onchange = event => selectPool(event.target.value);
   $('#activityAgent').onchange = event => { state.agent = event.target.value; clearSelection(); renderEvents(state); };
   $('#activitySession').onchange = event => { state.session = event.target.value; clearSelection(); renderEvents(state); };
-  $('#formatLogs').onchange = event => { state.format = event.target.checked; clearSelection(); renderEvents(state); };
-  $('#wrapLogs').onchange = event => $('#events').classList.toggle('wrap', event.target.checked);
-  $('#groupTools').onchange = event => { state.group = event.target.checked; clearSelection(); renderEvents(state); };
+  $('#formatLogs').onchange = event => { state.format = event.target.checked; saveDisplayPreferences(state); clearSelection(); renderEvents(state); };
+  $('#wrapLogs').onchange = event => { state.wrap = event.target.checked; saveDisplayPreferences(state); $('#events').classList.toggle('wrap', state.wrap); };
+  $('#groupTools').onchange = event => { state.group = event.target.checked; saveDisplayPreferences(state); clearSelection(); renderEvents(state); };
   $('#events').onclick = event => handleCodeAction(event, toast);
   document.querySelectorAll('.tab').forEach(button => button.onclick = () => {
     document.querySelectorAll('.tab').forEach(x => x.classList.toggle('active', x === button));
